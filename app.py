@@ -10,6 +10,7 @@ import shutil
 import smtplib
 import threading
 import time
+from urllib.parse import quote
 from flask import (
     Flask,
     flash,
@@ -161,7 +162,7 @@ def log_user_activity(event_type, username, mobile='', detail=''):
     return entry
 
 
-ADMIN_ACTIVITY = {'last_active': datetime.now()}
+ADMIN_ACTIVITY = {'last_active': _ist_now()}
 
 ADMIN_COOKIE_NAME = 'nav_admin_session'
 USER_COOKIE_NAME = 'nav_user_session'
@@ -172,7 +173,7 @@ def set_admin_cookie(response):
     token = auth_serializer.dumps({
         'is_admin': True,
         'role': 'admin',
-        'ts': datetime.now().isoformat(),
+        'ts': _ist_now().isoformat(),
     })
     response.set_cookie(
         ADMIN_COOKIE_NAME,
@@ -222,7 +223,7 @@ def get_user_auth():
             'username': session.get('user_username'),
             'mobile': session.get('user_mobile'),
             'role': 'user',
-            'login_ts': session.get('user_login_ts') or datetime.now().isoformat(),
+            'login_ts': session.get('user_login_ts') or _ist_now().isoformat(),
         }
     return None
 
@@ -241,7 +242,11 @@ def is_admin_authenticated():
     return False
 
 
-ADMIN_SETTINGS = {'auto_approval_enabled': True}
+# Auto-approval for NAV download always starts OFF until Admin turns it ON
+ADMIN_SETTINGS = {
+    'auto_approval_enabled': False,
+    'nav_download_auto_approval': False,
+}
 ADMIN_EMAIL = 'bijooshpadmakumar522@gmail.com'
 ADMIN_MOBILE = '+918078535666'
 
@@ -251,7 +256,7 @@ DEFAULT_USERS = [
         'name': 'Rahul Sharma',
         'mobile': '+91 9876543210',
         'status': 'Pending',
-        'registered_at': (datetime.now() - timedelta(minutes=3)).isoformat(),
+        'registered_at': (_ist_now() - timedelta(minutes=3)).isoformat(),
         'approved_at': None,
         'last_seen': None,
         'is_online': False,
@@ -261,8 +266,8 @@ DEFAULT_USERS = [
         'name': 'Priya Nair',
         'mobile': '+91 9876522888',
         'status': 'Approved',
-        'registered_at': (datetime.now() - timedelta(days=5)).isoformat(),
-        'approved_at': datetime.now().isoformat(),
+        'registered_at': (_ist_now() - timedelta(days=5)).isoformat(),
+        'approved_at': _ist_now().isoformat(),
         'last_seen': None,
         'is_online': False,
     },
@@ -271,12 +276,28 @@ DEFAULT_USERS = [
         'name': 'biju',
         'mobile': '+917034788666',
         'status': 'Approved',
-        'registered_at': (datetime.now() - timedelta(days=10)).isoformat(),
-        'approved_at': datetime.now().isoformat(),
+        'registered_at': (_ist_now() - timedelta(days=10)).isoformat(),
+        'approved_at': _ist_now().isoformat(),
         'last_seen': None,
         'is_online': False,
     },
 ]
+
+
+def _parse_ist_dt(val):
+    if isinstance(val, datetime):
+        if val.tzinfo is None:
+            return val.replace(tzinfo=timezone(timedelta(hours=5, minutes=30)))
+        return val.astimezone(timezone(timedelta(hours=5, minutes=30)))
+    if isinstance(val, str) and val:
+        try:
+            dt = datetime.fromisoformat(val)
+            if dt.tzinfo is None:
+                return dt.replace(tzinfo=timezone(timedelta(hours=5, minutes=30)))
+            return dt.astimezone(timezone(timedelta(hours=5, minutes=30)))
+        except Exception:
+            return None
+    return None
 
 
 def load_registered_users():
@@ -294,11 +315,11 @@ def load_registered_users():
     for u in users:
         for dt_key in ('registered_at', 'last_seen'):
             val = u.get(dt_key)
-            if isinstance(val, str) and val:
-                try:
-                    u[dt_key] = datetime.fromisoformat(val)
-                except Exception:
-                    u[dt_key] = datetime.now() if dt_key == 'registered_at' else None
+            parsed = _parse_ist_dt(val)
+            if parsed:
+                u[dt_key] = parsed
+            else:
+                u[dt_key] = _ist_now() if dt_key == 'registered_at' else None
     return users
 
 
@@ -322,12 +343,39 @@ REGISTERED_USERS = load_registered_users()
 save_registered_users()
 
 
+def _format_wa_phone(mobile_str):
+    digits = re.sub(r'\D', '', str(mobile_str or ''))
+    if len(digits) == 10:
+        digits = '91' + digits
+    return digits
+
+
+def _build_download_wa_link(username, mobile, filename):
+    wa_digits = _format_wa_phone(mobile)
+    if not wa_digits:
+        return ''
+    msg = (
+        f"Hello {username}, your NAV download request for ({filename}) "
+        f"has been approved by Admin. You can now download it from the portal."
+    )
+    return f"https://wa.me/{wa_digits}?text={quote(msg)}"
+
+
 def load_download_requests():
     if os.path.exists(REQUESTS_FILE):
         try:
             with open(REQUESTS_FILE, 'r', encoding='utf-8') as f:
                 raw = json.load(f)
                 if isinstance(raw, list):
+                    for item in raw:
+                        if not item.get('mobile'):
+                            u_match = next(
+                                (u for u in REGISTERED_USERS if u.get('name', '').strip().lower() == str(item.get('username', '')).strip().lower()),
+                                None,
+                            )
+                            item['mobile'] = u_match.get('mobile', '') if u_match else ''
+                        if item.get('status') == 'Approved' and not item.get('whatsapp_link') and item.get('mobile'):
+                            item['whatsapp_link'] = _build_download_wa_link(item.get('username', 'User'), item.get('mobile', ''), item.get('filename', 'latest_nav.jpg'))
                     return raw
         except Exception as e:
             print(f'Error loading download requests: {e}')
@@ -335,10 +383,12 @@ def load_download_requests():
         {
             'id': 1,
             'username': 'Rahul Sharma',
+            'mobile': '+91 9876543210',
             'filename': 'latest_nav.jpg',
             'type': 'download',
             'status': 'Pending',
-            'timestamp': datetime.now().strftime('%b %d, %Y, %I:%M %p'),
+            'timestamp': _ist_now().strftime('%b %d, %Y, %I:%M %p'),
+            'whatsapp_link': '',
         }
     ]
 
@@ -362,15 +412,15 @@ def ensure_user_record(username, mobile, preserve_approved=True):
         None,
     )
     if not user_record and username:
-        is_approved = preserve_approved or ADMIN_SETTINGS.get('auto_approval_enabled', True)
+        is_approved = preserve_approved
         user_record = {
             'id': len(REGISTERED_USERS) + 1,
             'name': username,
             'mobile': mobile,
             'status': 'Approved' if is_approved else 'Pending',
-            'registered_at': datetime.now(),
-            'approved_at': datetime.now().isoformat() if is_approved else None,
-            'last_seen': datetime.now(),
+            'registered_at': _ist_now(),
+            'approved_at': _ist_now().isoformat() if is_approved else None,
+            'last_seen': _ist_now(),
             'is_online': True,
         }
         REGISTERED_USERS.append(user_record)
@@ -379,7 +429,7 @@ def ensure_user_record(username, mobile, preserve_approved=True):
 
 
 def touch_user_online(mobile_or_name=None):
-    now = datetime.now()
+    now = _ist_now()
     user_auth = get_user_auth() or {}
     target_mobile = re.sub(r'\D', '', str(mobile_or_name or user_auth.get('mobile', '')))
     target_name = str(mobile_or_name or user_auth.get('username', '')).strip().lower()
@@ -393,8 +443,8 @@ def touch_user_online(mobile_or_name=None):
             u['online_status'] = 'Online'
             changed = True
         else:
-            last_seen = u.get('last_seen')
-            is_on = bool(isinstance(last_seen, datetime) and (now - last_seen) < timedelta(minutes=5))
+            last_seen = _parse_ist_dt(u.get('last_seen'))
+            is_on = bool(last_seen and (now - last_seen) < timedelta(minutes=5))
             u['is_online'] = is_on
             u['online_status'] = 'Online' if is_on else 'Offline'
     if changed:
@@ -403,10 +453,10 @@ def touch_user_online(mobile_or_name=None):
 
 
 def refresh_all_users_online_status():
-    now = datetime.now()
+    now = _ist_now()
     for u in REGISTERED_USERS:
-        last_seen = u.get('last_seen')
-        is_on = bool(isinstance(last_seen, datetime) and (now - last_seen) < timedelta(minutes=5))
+        last_seen = _parse_ist_dt(u.get('last_seen'))
+        is_on = bool(last_seen and (now - last_seen) < timedelta(minutes=5))
         u['is_online'] = is_on
         u['online_status'] = 'Online' if is_on else 'Offline'
     return REGISTERED_USERS
@@ -418,14 +468,14 @@ USER_FEEDBACKS = [
         'username': 'Rahul Sharma',
         'feedback': 'Great portal! Very intuitive and fast NAV updates.',
         'rating': 5,
-        'timestamp': datetime.now().strftime('%b %d, %Y, %I:%M %p'),
+        'timestamp': _ist_now().strftime('%b %d, %Y, %I:%M %p'),
     },
     {
         'id': 2,
         'username': 'Priya Nair',
         'feedback': 'The historical archive search feature is extremely useful.',
         'rating': 5,
-        'timestamp': datetime.now().strftime('%b %d, %Y, %I:%M %p'),
+        'timestamp': _ist_now().strftime('%b %d, %Y, %I:%M %p'),
     },
 ]
 
@@ -442,7 +492,7 @@ def _normalize_chat_message(msg):
             'role': 'user',
             'mobile': '',
             'message': str(msg),
-            'timestamp': datetime.now().strftime('%b %d, %Y, %I:%M %p'),
+            'timestamp': _ist_now().strftime('%b %d, %Y, %I:%M %p'),
         }
     name = (
         msg.get('username')
@@ -451,8 +501,8 @@ def _normalize_chat_message(msg):
         or ('Admin - Bijoosh Padmakumar' if msg.get('role') == 'admin' else 'biju')
     )
     name = str(name).strip() or 'biju'
-    text = str(msg.get('message') or msg.get('text') or '').strip()
-    ts = str(msg.get('timestamp') or datetime.now().strftime('%b %d, %Y, %I:%M %p')).strip()
+    text_val = str(msg.get('message') or msg.get('text') or '').strip()
+    ts = str(msg.get('timestamp') or _ist_now().strftime('%b %d, %Y, %I:%M %p')).strip()
     return {
         'id': msg.get('id', 0),
         'username': name,
@@ -460,7 +510,7 @@ def _normalize_chat_message(msg):
         'sender': name,
         'role': msg.get('role', 'user'),
         'mobile': str(msg.get('mobile') or ''),
-        'message': text,
+        'message': text_val,
         'timestamp': ts,
     }
 
@@ -490,25 +540,11 @@ CHAT_MESSAGES = load_chat_messages()
 
 
 def check_user_validity(user):
-    if not ADMIN_SETTINGS.get('auto_approval_enabled', True):
-        return
-    now = datetime.now()
-    if user['status'] == 'Pending':
-        reg_time = user.get('registered_at', now)
-        if isinstance(reg_time, str):
-            try:
-                reg_time = datetime.fromisoformat(reg_time)
-            except Exception:
-                reg_time = now
-        if now - reg_time > timedelta(minutes=5):
-            user['status'] = 'Approved'
-            user['approved_at'] = now.isoformat()
-            save_registered_users()
-
+    now = _ist_now()
     if user['status'] == 'Approved' and user.get('approved_at'):
         try:
-            approved_date = datetime.fromisoformat(user['approved_at'])
-            if now - approved_date > timedelta(days=30):
+            approved_date = _parse_ist_dt(user['approved_at'])
+            if approved_date and (now - approved_date > timedelta(days=30)):
                 user['status'] = 'Pending'
                 user['approved_at'] = None
                 user['registered_at'] = now
@@ -518,8 +554,7 @@ def check_user_validity(user):
 
 
 def get_festival_greeting():
-    now_utc = datetime.now(timezone.utc)
-    ist_now = now_utc + timedelta(hours=5, minutes=30)
+    ist_now = _ist_now()
     m = ist_now.month
     d = ist_now.day
     y = ist_now.year
@@ -561,7 +596,7 @@ WHATSAPP_LOGS = []
 
 
 def _dispatch_whatsapp_sync(message, to_phone=None):
-    now_str = datetime.now().strftime('%b %d, %Y, %I:%M:%S %p')
+    now_str = _ist_now().strftime('%b %d, %Y, %I:%M:%S %p')
 
     green_id = (os.getenv('GREEN_API_INSTANCE') or os.getenv('GREENAPI_ID_INSTANCE') or '').strip()
     green_token = (os.getenv('GREEN_API_TOKEN') or os.getenv('GREENAPI_API_TOKEN') or '').strip()
@@ -889,11 +924,20 @@ def fetch_yahoo_chart_series(symbol, range_str='20d'):
                         .get('quote', [{}])[0]
                         .get('close', [])
                     )
-                    points = []
+                    points_by_date = {}
                     for ts, cl in zip(timestamps, closes):
                         if cl is not None:
                             dt = datetime.fromtimestamp(ts, tz=ist_tz)
-                            points.append((dt, float(cl)))
+                            points_by_date[dt.date()] = (dt, float(cl))
+
+                    # Merge regularMarketPrice / regularMarketTime if Yahoo's daily candle array hasn't appended latest close yet
+                    reg_price = meta.get('regularMarketPrice')
+                    reg_time = meta.get('regularMarketTime')
+                    if reg_price is not None and reg_time is not None:
+                        reg_dt = datetime.fromtimestamp(reg_time, tz=ist_tz)
+                        points_by_date[reg_dt.date()] = (reg_dt, float(reg_price))
+
+                    points = [points_by_date[d] for d in sorted(points_by_date.keys())]
                     if points:
                         return meta, points
         except Exception as e:
@@ -903,13 +947,15 @@ def fetch_yahoo_chart_series(symbol, range_str='20d'):
 
 def get_live_market_data():
     cache = load_market_cache()
-    now_utc = datetime.now(timezone.utc)
-    ist_now = now_utc + timedelta(hours=5, minutes=30)
+    ist_tz = timezone(timedelta(hours=5, minutes=30))
+    ist_now = datetime.now(ist_tz)
     today_date = ist_now.date()
 
     is_weekend = ist_now.weekday() >= 5
     is_market_hours = (not is_weekend) and (
-        9 <= ist_now.hour < 16 or (ist_now.hour == 16 and ist_now.minute == 0)
+        (ist_now.hour == 9 and ist_now.minute >= 15)
+        or (10 <= ist_now.hour < 15)
+        or (ist_now.hour == 15 and ist_now.minute <= 30)
     )
 
     indices = {
@@ -920,6 +966,7 @@ def get_live_market_data():
 
     result = {}
     sensex_points = []
+    latest_market_dt = None
 
     for key, symbol in indices.items():
         meta, points = fetch_yahoo_chart_series(symbol, '20d')
@@ -929,7 +976,6 @@ def get_live_market_data():
                 t_obj = yf.Ticker(yf_sym)
                 hist = t_obj.history(period='20d', interval='1d')
                 if hist is not None and not hist.empty:
-                    ist_tz = timezone(timedelta(hours=5, minutes=30))
                     points = [
                         (idx.to_pydatetime().astimezone(ist_tz), float(row['Close']))
                         for idx, row in hist.iterrows()
@@ -942,14 +988,25 @@ def get_live_market_data():
             sensex_points = points
 
         if points:
-            completed = [p for p in points if p[0].date() < today_date]
-            ltp = meta.get('regularMarketPrice') if meta else None
-            if ltp is None:
-                ltp = points[-1][1]
+            last_pt_dt, last_pt_val = points[-1]
+            if meta and meta.get('regularMarketTime'):
+                try:
+                    meta_dt = datetime.fromtimestamp(meta['regularMarketTime'], tz=ist_tz)
+                    if meta_dt.date() >= last_pt_dt.date():
+                        last_pt_dt = meta_dt
+                except Exception:
+                    pass
+
+            if key == 'sensex' or latest_market_dt is None:
+                latest_market_dt = last_pt_dt
+
+            ltp = meta.get('regularMarketPrice') if (meta and meta.get('regularMarketPrice') is not None) else last_pt_val
             ltp = float(ltp)
 
-            if completed:
-                prev_close = completed[-1][1]
+            # Previous trading day close strictly before the latest quote's trading date
+            prior_days = [p for p in points if p[0].date() < last_pt_dt.date()]
+            if prior_days:
+                prev_close = prior_days[-1][1]
             elif len(points) >= 2:
                 prev_close = points[-2][1]
             else:
@@ -972,15 +1029,17 @@ def get_live_market_data():
 
     trend_data = []
     if sensex_points and len(sensex_points) >= 2:
-        completed = [p for p in sensex_points if p[0].date() < today_date]
-        if len(completed) < 5:
-            completed = sensex_points[:-1] if len(sensex_points) > 1 else sensex_points
-        last5 = completed[-5:]
-        prev_val = None
-        for idx_i, (dt_obj, close_val) in enumerate(last5):
+        # Take the 6 most recent trading days so the 5 displayed days each show accurate day-over-day change
+        recent_slice = sensex_points[-6:]
+        start_idx = 1 if len(recent_slice) == 6 else 0
+        for idx_i in range(start_idx, len(recent_slice)):
+            dt_obj, close_val = recent_slice[idx_i]
             dt_str = dt_obj.strftime('%d %b')
-            chg = round(close_val - prev_val, 2) if (prev_val is not None and idx_i > 0) else 0.0
-            prev_val = close_val
+            if idx_i > 0:
+                prev_val = recent_slice[idx_i - 1][1]
+                chg = round(close_val - prev_val, 2)
+            else:
+                chg = 0.0
             trend_data.append({
                 'date': dt_str,
                 'sensex': f'{close_val:,.2f}',
@@ -990,18 +1049,21 @@ def get_live_market_data():
     if not trend_data:
         trend_data = cache.get('trend_data') or DEFAULT_MARKET_CACHE['trend_data']
 
+    if not is_market_hours:
+        # Show the actual last trading day's date instead of today's weekend/off-hours date
+        as_on_dt = latest_market_dt or (sensex_points[-1][0] if sensex_points else ist_now)
+        time_label = f"CLOSED | As on 04:00 PM | {as_on_dt.strftime('%d %b %Y')}"
+    else:
+        time_label = f"Live as of: {ist_now.strftime('%b %d, %Y, %I:%M:%S %p')}"
+
     if result.get('sensex', {}).get('value') not in (None, '0.00'):
         save_market_cache({
             'nifty50': result['nifty50'],
             'sensex': result['sensex'],
             'nifty500': result['nifty500'],
             'trend_data': trend_data,
+            'time_label': time_label,
         })
-
-    if not is_market_hours:
-        time_label = f"CLOSED | As on 04:00 PM | {ist_now.strftime('%d %b %Y')}"
-    else:
-        time_label = f"Live as of: {ist_now.strftime('%b %d, %Y, %I:%M:%S %p')}"
 
     return {
         'nifty50': result['nifty50'],
@@ -1044,8 +1106,8 @@ def get_messages():
 @app.route('/api/send-message', methods=['POST'])
 def send_message():
     data = request.get_json(silent=True) or request.form or {}
-    text = str(data.get('message') or data.get('text') or '').strip()
-    if not text:
+    text_msg = str(data.get('message') or data.get('text') or '').strip()
+    if not text_msg:
         return jsonify({'success': False, 'message': 'Message cannot be empty.'}), 400
 
     portal_role = str(
@@ -1060,7 +1122,7 @@ def send_message():
         sender_name = 'Admin - Bijoosh Padmakumar'
         role = 'admin'
         mobile = ADMIN_MOBILE
-        ADMIN_ACTIVITY['last_active'] = datetime.now()
+        ADMIN_ACTIVITY['last_active'] = _ist_now()
     else:
         user_auth = get_user_auth()
         if not user_auth:
@@ -1078,19 +1140,19 @@ def send_message():
         'sender': sender_name,
         'role': role,
         'mobile': mobile,
-        'message': text,
-        'timestamp': datetime.now().strftime('%b %d, %Y, %I:%M %p'),
+        'message': text_msg,
+        'timestamp': _ist_now().strftime('%b %d, %Y, %I:%M %p'),
     })
     CHAT_MESSAGES.append(entry)
     save_chat_messages(CHAT_MESSAGES)
 
     if role == 'user':
-        log_user_activity('message', sender_name, mobile, text[:160])
+        log_user_activity('message', sender_name, mobile, text_msg[:160])
         send_whatsapp_notification(
             f"💬 *User Message*\n\n"
             f"*User:* {sender_name}\n"
             f"*Mobile:* {mobile}\n"
-            f"*Message:* {text}"
+            f"*Message:* {text_msg}"
         )
 
     return jsonify({
@@ -1142,8 +1204,7 @@ def parse_fund_excel_from_db(table_name):
 
 
 def is_today_filename(filename, upload_timestamp=None):
-    now_utc = datetime.now(timezone.utc)
-    ist_now = now_utc + timedelta(hours=5, minutes=30)
+    ist_now = _ist_now()
 
     today_patterns = [
         ist_now.strftime('%d-%m-%Y'),
@@ -1160,8 +1221,8 @@ def is_today_filename(filename, upload_timestamp=None):
 
     if upload_timestamp:
         try:
-            dt = datetime.fromisoformat(upload_timestamp)
-            if dt.date() == ist_now.date():
+            dt = _parse_ist_dt(upload_timestamp)
+            if dt and dt.date() == ist_now.date():
                 return True
         except Exception:
             pass
@@ -1180,12 +1241,12 @@ def extract_date_from_filename(filename):
         except ValueError:
             continue
 
-    year = datetime.now().strftime('%Y')
+    year = _ist_now().strftime('%Y')
     match_year = re.search(r'(20\d{2})', fn)
     if match_year:
         year = match_year.group(1)
 
-    month = datetime.now().strftime('%B')
+    month = _ist_now().strftime('%B')
     month_map = {
         'jan': 'January', 'feb': 'February', 'mar': 'March', 'apr': 'April',
         'may': 'May', 'jun': 'June', 'jul': 'July', 'aug': 'August',
@@ -1239,7 +1300,8 @@ def login():
             display_code = request.form.get('display_code', '').strip()
             if (mobile in PENDING_OTPS and PENDING_OTPS[mobile] == entered_code) or (display_code and entered_code == display_code):
                 PENDING_OTPS.pop(mobile, None)
-                login_ts = datetime.now().isoformat()
+                now_ist = _ist_now()
+                login_ts = now_ist.isoformat()
                 session.permanent = True
                 session['user_username'] = username
                 session['user_mobile'] = mobile
@@ -1251,10 +1313,10 @@ def login():
                         'id': len(REGISTERED_USERS) + 1,
                         'name': username,
                         'mobile': mobile,
-                        'status': 'Approved' if ADMIN_SETTINGS.get('auto_approval_enabled', True) else 'Pending',
-                        'registered_at': datetime.now(),
-                        'approved_at': datetime.now().isoformat() if ADMIN_SETTINGS.get('auto_approval_enabled', True) else None,
-                        'last_seen': datetime.now(),
+                        'status': 'Approved' if ADMIN_SETTINGS.get('auto_approval_enabled', False) else 'Pending',
+                        'registered_at': now_ist,
+                        'approved_at': login_ts if ADMIN_SETTINGS.get('auto_approval_enabled', False) else None,
+                        'last_seen': now_ist,
                         'is_online': True,
                     }
                     REGISTERED_USERS.append(user_record)
@@ -1268,6 +1330,7 @@ def login():
                     )
                 else:
                     user_record['name'] = username
+                    user_record['last_seen'] = now_ist
                     check_user_validity(user_record)
                     save_registered_users()
                 touch_user_online(mobile)
@@ -1318,9 +1381,10 @@ def user_dashboard():
     try:
         login_ts_raw = user_auth.get('login_ts')
         if login_ts_raw:
-            login_dt = datetime.fromisoformat(login_ts_raw)
-            elapsed_days = (datetime.now() - login_dt).days
-            remaining_days = max(0, 30 - elapsed_days)
+            login_dt = _parse_ist_dt(login_ts_raw)
+            if login_dt:
+                elapsed_days = (_ist_now() - login_dt).days
+                remaining_days = max(0, 30 - elapsed_days)
     except Exception:
         remaining_days = 30
 
@@ -1332,12 +1396,12 @@ def user_dashboard():
             'nifty50': cache['nifty50'],
             'sensex': cache['sensex'],
             'nifty500': cache['nifty500'],
-            'time_label': 'Cached Market Data',
+            'time_label': cache.get('time_label', 'Cached Market Data'),
             'is_market_open': False,
         }
         market_trend_data = cache.get('trend_data', [])
 
-    admin_online = (datetime.now() - ADMIN_ACTIVITY['last_active']) < timedelta(minutes=5)
+    admin_online = (_ist_now() - _parse_ist_dt(ADMIN_ACTIVITY['last_active'])) < timedelta(minutes=5)
     festival_greeting = get_festival_greeting()
 
     latest_data_updated = False
@@ -1386,7 +1450,7 @@ def api_user_state():
     username = user_auth.get('username', 'Client')
     touch_user_online(user_auth.get('mobile'))
     user_requests = [r for r in DOWNLOAD_REQUESTS if r.get('username', '').lower() == username.lower()]
-    admin_online = (datetime.now() - ADMIN_ACTIVITY['last_active']) < timedelta(minutes=5)
+    admin_online = (_ist_now() - _parse_ist_dt(ADMIN_ACTIVITY['last_active'])) < timedelta(minutes=5)
     return jsonify({
         'success': True,
         'download_requests': user_requests,
@@ -1403,29 +1467,42 @@ def request_download():
     file_name = data.get('filename', 'latest_nav.jpg')
     download_type = data.get('type', 'download')
     username = user_auth.get('username', 'Client')
+    mobile = user_auth.get('mobile', '')
+
+    auto_nav = bool(ADMIN_SETTINGS.get('nav_download_auto_approval', False))
+    status_val = 'Approved' if auto_nav else 'Pending'
+    wa_link = _build_download_wa_link(username, mobile, file_name) if auto_nav else ''
 
     req_id = len(DOWNLOAD_REQUESTS) + 1
     entry = {
         'id': req_id,
         'username': username,
+        'mobile': mobile,
         'filename': file_name,
         'type': download_type,
-        'status': 'Pending',
-        'timestamp': datetime.now().strftime('%b %d, %Y, %I:%M %p'),
+        'status': status_val,
+        'timestamp': _ist_now().strftime('%b %d, %Y, %I:%M %p'),
+        'whatsapp_link': wa_link,
     }
     DOWNLOAD_REQUESTS.append(entry)
     save_download_requests()
-    touch_user_online(user_auth.get('mobile'))
-    log_user_activity('download_request', username, user_auth.get('mobile', ''), f"{file_name} ({download_type})")
+    touch_user_online(mobile)
+    log_user_activity('download_request', username, mobile, f"{file_name} ({download_type}) [{status_val}]")
     send_whatsapp_notification(
-        f"📥 *Download Request*\n\n"
+        f"📥 *Download Request ({status_val})*\n\n"
         f"*User:* {username}\n"
+        f"*Mobile:* {mobile}\n"
         f"*File:* {file_name}\n"
         f"*Type:* {download_type}"
     )
+    msg = (
+        'Download auto-approved! You can download now.'
+        if auto_nav
+        else 'Approval request sent to Admin successfully.'
+    )
     return jsonify({
         'success': True,
-        'message': 'Approval request sent to Admin successfully.',
+        'message': msg,
         'request': entry,
     })
 
@@ -1521,7 +1598,7 @@ def submit_feedback():
         'username': user_auth.get('username', 'Client'),
         'feedback': feedback_text,
         'rating': int(rating) if rating.isdigit() else 5,
-        'timestamp': datetime.now().strftime('%b %d, %Y, %I:%M %p'),
+        'timestamp': _ist_now().strftime('%b %d, %Y, %I:%M %p'),
     }
     USER_FEEDBACKS.append(entry)
     touch_user_online(user_auth.get('mobile'))
@@ -1546,7 +1623,7 @@ def admin_login():
         if mobile_input == '+918078535666' and password_input == 'Bichu@5419':
             session.permanent = True
             session['admin_authenticated'] = True
-            ADMIN_ACTIVITY['last_active'] = datetime.now()
+            ADMIN_ACTIVITY['last_active'] = _ist_now()
             resp = redirect(url_for('admin_dashboard'))
             return set_admin_cookie(resp)
         else:
@@ -1566,7 +1643,7 @@ def admin_dashboard():
     if not is_admin_authenticated():
         return redirect(url_for('admin_login'))
 
-    ADMIN_ACTIVITY['last_active'] = datetime.now()
+    ADMIN_ACTIVITY['last_active'] = _ist_now()
     refresh_all_users_online_status()
 
     for user in REGISTERED_USERS:
@@ -1587,7 +1664,8 @@ def admin_dashboard():
         balancer_data=parse_fund_excel_from_db('balancer_funds'),
         debt_data=parse_fund_excel_from_db('debt_funds'),
         auto_approval_enabled=ADMIN_SETTINGS['auto_approval_enabled'],
-        current_time=datetime.now().strftime('%b %d, %Y, %I:%M:%S %p'),
+        nav_download_auto_approval=ADMIN_SETTINGS.get('nav_download_auto_approval', False),
+        current_time=_ist_now().strftime('%b %d, %Y, %I:%M:%S %p'),
         festival_greeting=festival_greeting,
         user_filter=user_filter,
         messages=[_normalize_chat_message(m) for m in CHAT_MESSAGES],
@@ -1599,12 +1677,12 @@ def admin_dashboard():
 def api_admin_state():
     if not is_admin_authenticated():
         return jsonify({'success': False}), 401
-    ADMIN_ACTIVITY['last_active'] = datetime.now()
+    ADMIN_ACTIVITY['last_active'] = _ist_now()
     refresh_all_users_online_status()
     users_payload = []
     for u in REGISTERED_USERS:
-        last_seen = u.get('last_seen')
-        last_seen_str = last_seen.strftime('%b %d, %Y, %I:%M %p') if isinstance(last_seen, datetime) else (u.get('last_login') or 'N/A')
+        last_seen = _parse_ist_dt(u.get('last_seen'))
+        last_seen_str = last_seen.strftime('%b %d, %Y, %I:%M %p') if last_seen else (u.get('last_login') or 'N/A')
         users_payload.append({
             'id': u['id'],
             'name': u['name'],
@@ -1618,8 +1696,34 @@ def api_admin_state():
         'users': users_payload,
         'download_requests': DOWNLOAD_REQUESTS,
         'feedbacks': USER_FEEDBACKS,
-        'auto_approval_enabled': ADMIN_SETTINGS.get('auto_approval_enabled', True),
+        'auto_approval_enabled': ADMIN_SETTINGS.get('auto_approval_enabled', False),
+        'nav_download_auto_approval': ADMIN_SETTINGS.get('nav_download_auto_approval', False),
     })
+
+
+@app.route('/toggle-nav-download-auto-approval', methods=['POST'])
+def toggle_nav_download_auto_approval():
+    if not is_admin_authenticated():
+        if request.is_json:
+            return jsonify({'success': False, 'message': 'Unauthorized'}), 401
+        return redirect(url_for('admin_login'))
+    ADMIN_ACTIVITY['last_active'] = _ist_now()
+    data = request.get_json(silent=True) or {}
+    if 'enabled' in data:
+        ADMIN_SETTINGS['nav_download_auto_approval'] = bool(data['enabled'])
+    else:
+        ADMIN_SETTINGS['nav_download_auto_approval'] = not ADMIN_SETTINGS.get('nav_download_auto_approval', False)
+
+    is_on = ADMIN_SETTINGS['nav_download_auto_approval']
+    msg = 'Auto Approval ON' if is_on else 'Auto Approval OFF'
+    if request.is_json:
+        return jsonify({
+            'success': True,
+            'nav_download_auto_approval': is_on,
+            'message': msg,
+        })
+    flash(msg, 'success')
+    return redirect(url_for('admin_dashboard'))
 
 
 @app.route('/admin/approve-download/<int:req_id>', methods=['POST'])
@@ -1628,16 +1732,36 @@ def approve_download(req_id):
         if request.is_json:
             return jsonify({'success': False, 'message': 'Unauthorized'}), 401
         return redirect(url_for('admin_login'))
-    ADMIN_ACTIVITY['last_active'] = datetime.now()
+    ADMIN_ACTIVITY['last_active'] = _ist_now()
+    wa_link = ''
+    approved_req = None
     for req in DOWNLOAD_REQUESTS:
         if req['id'] == req_id:
             req['status'] = 'Approved'
+            if not req.get('mobile'):
+                u_match = next(
+                    (u for u in REGISTERED_USERS if u.get('name', '').strip().lower() == str(req.get('username', '')).strip().lower()),
+                    None,
+                )
+                req['mobile'] = u_match.get('mobile', '') if u_match else ''
+            wa_link = _build_download_wa_link(req.get('username', 'User'), req.get('mobile', ''), req.get('filename', 'latest_nav.jpg'))
+            req['whatsapp_link'] = wa_link
+            approved_req = req
             save_download_requests()
+            if req.get('mobile'):
+                send_whatsapp_notification(
+                    f"Hello {req.get('username', 'User')}, your NAV download request for ({req.get('filename', 'latest_nav.jpg')}) has been approved by Admin.",
+                    to_phone=req.get('mobile'),
+                )
             if not request.is_json:
                 flash(f"Download request for {req['filename']} approved!", 'success')
             break
     if request.is_json:
-        return jsonify({'success': True})
+        return jsonify({
+            'success': True,
+            'whatsapp_link': wa_link,
+            'request': approved_req,
+        })
     return redirect(url_for('admin_dashboard'))
 
 
@@ -1647,7 +1771,7 @@ def reject_download(req_id):
         if request.is_json:
             return jsonify({'success': False, 'message': 'Unauthorized'}), 401
         return redirect(url_for('admin_login'))
-    ADMIN_ACTIVITY['last_active'] = datetime.now()
+    ADMIN_ACTIVITY['last_active'] = _ist_now()
     for req in DOWNLOAD_REQUESTS:
         if req['id'] == req_id:
             req['status'] = 'Rejected'
@@ -1666,7 +1790,7 @@ def admin_send_eod_now():
         if request.is_json:
             return jsonify({'success': False, 'message': 'Unauthorized'}), 401
         return redirect(url_for('admin_login'))
-    ADMIN_ACTIVITY['last_active'] = datetime.now()
+    ADMIN_ACTIVITY['last_active'] = _ist_now()
     report_text = send_eod_and_goodnight_whatsapp(include_goodnight=True)
     if request.is_json:
         return jsonify({
@@ -1684,8 +1808,8 @@ def toggle_auto_approval():
         if request.is_json:
             return jsonify({'success': False, 'message': 'Unauthorized'}), 401
         return redirect(url_for('admin_login'))
-    ADMIN_ACTIVITY['last_active'] = datetime.now()
-    ADMIN_SETTINGS['auto_approval_enabled'] = not ADMIN_SETTINGS.get('auto_approval_enabled', True)
+    ADMIN_ACTIVITY['last_active'] = _ist_now()
+    ADMIN_SETTINGS['auto_approval_enabled'] = not ADMIN_SETTINGS.get('auto_approval_enabled', False)
     status_text = 'Enabled' if ADMIN_SETTINGS['auto_approval_enabled'] else 'Disabled'
     if request.is_json:
         return jsonify({
@@ -1704,13 +1828,13 @@ def update_user_status(user_id, status):
             return jsonify({'success': False, 'message': 'Unauthorized'}), 401
         return redirect(url_for('admin_login'))
 
-    ADMIN_ACTIVITY['last_active'] = datetime.now()
+    ADMIN_ACTIVITY['last_active'] = _ist_now()
 
     for user in REGISTERED_USERS:
         if user['id'] == user_id:
             user['status'] = status.capitalize()
             if status.capitalize() == 'Approved':
-                user['approved_at'] = datetime.now().isoformat()
+                user['approved_at'] = _ist_now().isoformat()
             else:
                 user['approved_at'] = None
             save_registered_users()
@@ -1727,8 +1851,8 @@ def approve_all_users():
             return jsonify({'success': False, 'message': 'Unauthorized'}), 401
         return redirect(url_for('admin_login'))
 
-    ADMIN_ACTIVITY['last_active'] = datetime.now()
-    now_iso = datetime.now().isoformat()
+    ADMIN_ACTIVITY['last_active'] = _ist_now()
+    now_iso = _ist_now().isoformat()
     for user in REGISTERED_USERS:
         if user['status'] == 'Pending':
             user['status'] = 'Approved'
@@ -1747,7 +1871,7 @@ def decline_all_users():
             return jsonify({'success': False, 'message': 'Unauthorized'}), 401
         return redirect(url_for('admin_login'))
 
-    ADMIN_ACTIVITY['last_active'] = datetime.now()
+    ADMIN_ACTIVITY['last_active'] = _ist_now()
     for user in REGISTERED_USERS:
         if user['status'] == 'Pending':
             user['status'] = 'Pending'
@@ -2044,14 +2168,154 @@ def user_fund_detail(category, fund_name):
     )
 
 
+ADMIN_DASHBOARD_ENHANCEMENT_SNIPPET = """
+<script>
+(function () {
+  function initNavRequestControls() {
+    var tables = document.querySelectorAll('table');
+    var reqTable = null;
+    for (var i = 0; i < tables.length; i++) {
+      var headerText = (tables[i].innerText || '').toLowerCase();
+      if (headerText.indexOf('requested file') !== -1 && headerText.indexOf('status') !== -1) {
+        reqTable = tables[i];
+        break;
+      }
+    }
+    if (!reqTable) return;
+
+    var cardContainer = reqTable.closest('.card, .section-box, .panel, div');
+    if (cardContainer && !document.getElementById('nav-download-controls-bar')) {
+      var isAutoOn = {{ 'true' if nav_download_auto_approval else 'false' }};
+      var bar = document.createElement('div');
+      bar.id = 'nav-download-controls-bar';
+      bar.style.cssText = 'display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin:10px 0 12px 0;';
+
+      var leftGroup = document.createElement('div');
+      leftGroup.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;';
+
+      var statusSelect = document.createElement('select');
+      statusSelect.id = 'nav-req-status-filter';
+      statusSelect.style.cssText = 'padding:6px 10px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#f8fafc;font-size:13px;';
+      statusSelect.innerHTML = '<option value="ALL">All Status</option><option value="Pending">Pending</option><option value="Approved">Approved</option><option value="Rejected">Rejected</option>';
+
+      var searchInput = document.createElement('input');
+      searchInput.id = 'nav-req-search-filter';
+      searchInput.type = 'text';
+      searchInput.placeholder = 'Filter by user or file...';
+      searchInput.style.cssText = 'padding:6px 10px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#f8fafc;font-size:13px;min-width:190px;';
+
+      var resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.textContent = 'Reset';
+      resetBtn.style.cssText = 'padding:6px 10px;border-radius:6px;border:1px solid #475569;background:transparent;color:#cbd5e1;font-size:12px;cursor:pointer;';
+
+      leftGroup.appendChild(statusSelect);
+      leftGroup.appendChild(searchInput);
+      leftGroup.appendChild(resetBtn);
+
+      var rightGroup = document.createElement('div');
+      rightGroup.style.cssText = 'display:flex;gap:8px;align-items:center;';
+
+      var toggleLabel = document.createElement('label');
+      toggleLabel.style.cssText = 'display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;color:#e2e8f0;';
+
+      var toggleCheckbox = document.createElement('input');
+      toggleCheckbox.type = 'checkbox';
+      toggleCheckbox.id = 'nav-auto-approve-toggle';
+      toggleCheckbox.checked = isAutoOn;
+
+      var toggleText = document.createElement('span');
+      toggleText.textContent = 'Auto Approve NAV';
+
+      var statusBadge = document.createElement('span');
+      statusBadge.id = 'nav-auto-approve-badge';
+      statusBadge.style.cssText = 'padding:3px 8px;border-radius:4px;font-size:12px;font-weight:600;background:#16a34a;color:#ffffff;' + (isAutoOn ? 'display:inline-block;' : 'display:none;');
+      statusBadge.textContent = 'Auto Approval ON';
+
+      toggleLabel.appendChild(toggleCheckbox);
+      toggleLabel.appendChild(toggleText);
+      rightGroup.appendChild(toggleLabel);
+      rightGroup.appendChild(statusBadge);
+
+      bar.appendChild(leftGroup);
+      bar.appendChild(rightGroup);
+      reqTable.parentNode.insertBefore(bar, reqTable);
+
+      function applyFilter() {
+        var chosenStatus = (statusSelect.value || 'ALL').toLowerCase();
+        var query = (searchInput.value || '').trim().toLowerCase();
+        var tbody = reqTable.querySelector('tbody') || reqTable;
+        var rows = tbody.querySelectorAll('tr');
+        for (var r = 0; r < rows.length; r++) {
+          var row = rows[r];
+          if (row.querySelector('th')) continue;
+          var txt = (row.innerText || '').toLowerCase();
+          var statusOk = chosenStatus === 'all' || txt.indexOf(chosenStatus) !== -1;
+          var queryOk = !query || txt.indexOf(query) !== -1;
+          row.style.display = (statusOk && queryOk) ? '' : 'none';
+        }
+      }
+
+      statusSelect.addEventListener('change', applyFilter);
+      searchInput.addEventListener('input', applyFilter);
+      resetBtn.addEventListener('click', function () {
+        statusSelect.value = 'ALL';
+        searchInput.value = '';
+        applyFilter();
+      });
+
+      toggleCheckbox.addEventListener('change', function () {
+        var desired = toggleCheckbox.checked;
+        fetch('/toggle-nav-download-auto-approval', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: desired })
+        })
+          .then(function (res) { return res.json(); })
+          .then(function (data) {
+            if (data && data.success) {
+              var active = !!data.nav_download_auto_approval;
+              toggleCheckbox.checked = active;
+              statusBadge.style.display = active ? 'inline-block' : 'none';
+            }
+          })
+          .catch(function () {});
+      });
+
+      var observer = new MutationObserver(function () {
+        applyFilter();
+      });
+      var targetBody = reqTable.querySelector('tbody') || reqTable;
+      observer.observe(targetBody, { childList: true, subtree: true });
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initNavRequestControls);
+  } else {
+    initNavRequestControls();
+  }
+})();
+</script>
+"""
+
+
 @app.after_request
 def lock_dashboard_fund_links(response):
     try:
         if response.content_type and 'text/html' in response.content_type and response.status_code == 200:
             html = response.get_data(as_text=True)
-            if request.path == '/admin-dashboard' and is_admin_authenticated() and '/fund/' in html:
-                html = html.replace('href="/fund/', 'href="/admin/fund/')
-                html = html.replace("href='/fund/", "href='/admin/fund/")
+            if request.path == '/admin-dashboard' and is_admin_authenticated():
+                if '/fund/' in html:
+                    html = html.replace('href="/fund/', 'href="/admin/fund/')
+                    html = html.replace("href='/fund/", "href='/admin/fund/")
+                if '</body>' in html and 'nav-download-controls-bar' not in html:
+                    is_on_str = 'true' if ADMIN_SETTINGS.get('nav_download_auto_approval', False) else 'false'
+                    injected = ADMIN_DASHBOARD_ENHANCEMENT_SNIPPET.replace(
+                        "{{ 'true' if nav_download_auto_approval else 'false' }}",
+                        is_on_str,
+                    )
+                    html = html.replace('</body>', injected + '\n</body>')
                 response.set_data(html)
             elif request.path == '/user-dashboard' and '/fund/' in html:
                 html = html.replace('href="/fund/', 'href="/user/fund/')
@@ -2067,7 +2331,7 @@ def upload_master_category():
     if not is_admin_authenticated():
         return redirect(url_for('admin_login'))
 
-    ADMIN_ACTIVITY['last_active'] = datetime.now()
+    ADMIN_ACTIVITY['last_active'] = _ist_now()
 
     if request.method == 'POST':
         try:
@@ -2105,7 +2369,7 @@ def upload_nav():
     if not is_admin_authenticated():
         return redirect(url_for('admin_login'))
 
-    ADMIN_ACTIVITY['last_active'] = datetime.now()
+    ADMIN_ACTIVITY['last_active'] = _ist_now()
 
     if request.method == 'POST':
         try:
@@ -2114,7 +2378,7 @@ def upload_nav():
                 raw_fn = file.filename
                 filename = secure_filename(raw_fn)
                 if not filename:
-                    filename = f'{datetime.now().strftime("%d-%m-%Y")}.jpg'
+                    filename = f'{_ist_now().strftime("%d-%m-%Y")}.jpg'
 
                 file_path_upload = os.path.join(app.config['UPLOAD_FOLDER'], filename)
                 latest_ref_path = os.path.join(app.config['UPLOAD_FOLDER'], 'latest_nav.jpg')
@@ -2141,7 +2405,7 @@ def upload_nav():
                     json.dump({
                         'filename': filename,
                         'original_filename': raw_fn,
-                        'upload_time': datetime.now().isoformat(),
+                        'upload_time': _ist_now().isoformat(),
                     }, mf)
 
                 target_year, target_month = extract_date_from_filename(raw_fn)
@@ -2169,11 +2433,11 @@ def upload_archive():
     if not is_admin_authenticated():
         return redirect(url_for('admin_login'))
 
-    ADMIN_ACTIVITY['last_active'] = datetime.now()
+    ADMIN_ACTIVITY['last_active'] = _ist_now()
 
     if request.method == 'POST':
         try:
-            year = request.form.get('archive_year', datetime.now().strftime('%Y'))
+            year = request.form.get('archive_year', _ist_now().strftime('%Y'))
             month_input = request.form.get('archive_month', 'Oct').strip().lower()
 
             month_map = {
@@ -2191,7 +2455,7 @@ def upload_archive():
                     raw_fn = file.filename
                     filename = secure_filename(raw_fn)
                     if not filename:
-                        filename = f'{datetime.now().strftime("%d-%m-%Y")}.jpg'
+                        filename = f'{_ist_now().strftime("%d-%m-%Y")}.jpg'
 
                     f_year, f_month = extract_date_from_filename(raw_fn)
                     target_year = f_year if f_year else year
@@ -2221,7 +2485,7 @@ def delete_archive_file(filename):
     if not is_admin_authenticated():
         return redirect(url_for('admin_login'))
 
-    ADMIN_ACTIVITY['last_active'] = datetime.now()
+    ADMIN_ACTIVITY['last_active'] = _ist_now()
 
     try:
         file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
